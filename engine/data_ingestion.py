@@ -1,6 +1,8 @@
 import json
 import logging
+from datetime import datetime
 from enum import Enum
+from typing import Any
 
 from graphiti_core.nodes import EpisodeType
 
@@ -13,6 +15,19 @@ class DataType(str, Enum):
     MESSAGE = "message"
     TEXT = "text"
     JSON = "json"
+
+
+def parse_datetime(value: Any) -> datetime | None:
+    """Parse an ISO-8601 string, pass a datetime through, or return ``None``."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        logger.warning("Ignoring unparsable timestamp: %r", value)
+        return None
 
 
 def normalize_episode_type(data_type: str | None) -> EpisodeType:

@@ -11,6 +11,7 @@ from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerCli
 from graphiti_core.driver.falkordb_driver import FalkorDriver
 from graphiti_core.driver.neo4j_driver import Neo4jDriver
 from graphiti_core.edges import EntityEdge
+from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.embedder.openai import OpenAIEmbedderConfig
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.nodes import EntityNode, EpisodeType
@@ -19,7 +20,7 @@ from graphiti_core.utils import bulk_utils as graphiti_bulk_utils
 from engine.compat_embedder import CompatOpenAIEmbedder
 from config import Settings
 from engine.compat_openai_client import CompatOpenAIGenericClient
-from engine.data_ingestion import normalize_episode_body, normalize_episode_type
+from engine.data_ingestion import MAX_DATA_SIZE, normalize_episode_body, normalize_episode_type
 
 _GRAPHITI_SAVE_PATCHED = False
 _ORIGINAL_ADD_NODES_AND_EDGES_BULK_TX = graphiti_bulk_utils.add_nodes_and_edges_bulk_tx
@@ -125,7 +126,14 @@ def create_graphiti(s: Settings) -> Graphiti:
     patch_graphiti_save_paths()
 
     if s.graph_db == "neo4j":
-        driver = Neo4jDriver(uri=s.neo4j_uri, user=s.neo4j_user, password=s.neo4j_password)
+        # graphiti-core constructs its own Neo4j client and does not forward
+        # pool kwargs, so overriding ``driver.client`` would leak the original
+        # pool and break on upgrades. The ingest queue bounds how many jobs
+        # write concurrently, which is the real CPU guard; the driver's default
+        # pool is therefore kept untouched.
+        driver = Neo4jDriver(
+            uri=s.neo4j_uri, user=s.neo4j_user, password=s.neo4j_password
+        )
     else:
         driver = FalkorDriver(host=s.falkordb_host, port=s.falkordb_port)
 
@@ -152,7 +160,14 @@ def create_graphiti(s: Settings) -> Graphiti:
         )
     )
 
-    return Graphiti(graph_driver=driver, llm_client=llm_client, embedder=embedder, cross_encoder=reranker)
+    # This caps graphiti coroutines within one job. The queue caps active jobs.
+    return Graphiti(
+        graph_driver=driver,
+        llm_client=llm_client,
+        embedder=embedder,
+        cross_encoder=reranker,
+        max_coroutines=s.graph_max_coroutines,
+    )
 
 
 patch_graphiti_save_paths()
@@ -188,29 +203,49 @@ async def add_single_episode(
     return result.episode.uuid, name
 
 
+async def add_message_to_graph(
+    graphiti: Graphiti,
+    session_id: str,
+    message: dict[str, Any],
+) -> None:
+    """Add one {role, content} message to the knowledge graph.
+
+    The queue calls this once per message so it can persist per-message progress;
+    a failure propagates to the queue instead of being swallowed, so retries are
+    not silently skipped.
+    """
+    role = message.get("role") or "unknown"
+    content = message.get("content") or ""
+    if len(content) > MAX_DATA_SIZE:
+        raise ValueError(
+            f"Message exceeds maximum size of {MAX_DATA_SIZE} characters. "
+            "Please chunk large messages before ingestion."
+        )
+    episode_body = f"{role}: {content}"
+    await graphiti.add_episode(
+        name=f"msg_{session_id}_{datetime.now(timezone.utc).timestamp()}",
+        episode_body=episode_body,
+        source_description="conversation",
+        reference_time=datetime.now(timezone.utc),
+        source=EpisodeType.message,
+        group_id=session_id,
+    )
+
+
 async def add_messages_to_graph(
     graphiti: Graphiti,
     session_id: str,
     messages: list[dict[str, Any]],
 ) -> None:
-    """Add a list of {role, content} messages to the knowledge graph."""
-    logger.info("Adding %d messages to graph for session %s", len(messages), session_id)
-    try:
-        for msg in messages:
-            role = msg.get("role", "unknown")
-            content = msg.get("content", "")
-            episode_body = f"{role}: {content}"
-            await graphiti.add_episode(
-                name=f"msg_{session_id}_{datetime.now(timezone.utc).timestamp()}",
-                episode_body=episode_body,
-                source_description="conversation",
-                reference_time=datetime.now(timezone.utc),
-                source=EpisodeType.message,
-                group_id=session_id,
-            )
-        logger.info("Successfully added messages for session %s", session_id)
-    except Exception as e:
-        logger.error("Failed to add messages for session %s: %s", session_id, e, exc_info=True)
+    """Deprecated compatibility API: write messages inline, bypassing the queue.
+
+    The ingestion queue calls :func:`add_message_to_graph` once per message so it
+    can persist per-message progress. This wrapper keeps the previous entry point
+    working for external callers, but it is **not** throttled and lets exceptions
+    propagate; new code should use ``POST /sessions/{id}/memory`` instead.
+    """
+    for message in messages:
+        await add_message_to_graph(graphiti, session_id, message)
 
 
 async def search_graph(
@@ -250,26 +285,27 @@ async def clear_session_graph(graphiti: Graphiti, session_id: str) -> None:
 
 
 async def get_fact_by_uuid(graphiti: Graphiti, uuid: str) -> dict[str, Any] | None:
-    """Get a single fact (EntityEdge) by UUID."""
+    """Get a single fact (EntityEdge) by UUID, or ``None`` when it does not exist."""
     try:
         edge = await EntityEdge.get_by_uuid(graphiti.driver, uuid)
-        return {
-            "uuid": edge.uuid,
-            "fact": edge.fact,
-            "created_at": edge.created_at.isoformat() if edge.created_at else None,
-        }
-    except Exception:
+    except EdgeNotFoundError:
         return None
+    return {
+        "uuid": edge.uuid,
+        "fact": edge.fact,
+        "created_at": edge.created_at.isoformat() if edge.created_at else None,
+        "group_id": getattr(edge, "group_id", None),
+    }
 
 
 async def delete_fact_by_uuid(graphiti: Graphiti, uuid: str) -> bool:
-    """Delete a single fact (EntityEdge) by UUID."""
+    """Delete a single fact (EntityEdge) by UUID; ``False`` when it is absent."""
     try:
         edge = await EntityEdge.get_by_uuid(graphiti.driver, uuid)
-        await edge.delete(graphiti.driver)
-        return True
-    except Exception:
+    except EdgeNotFoundError:
         return False
+    await edge.delete(graphiti.driver)
+    return True
 
 
 async def delete_episode_by_uuid(graphiti: Graphiti, uuid: str) -> bool:

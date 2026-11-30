@@ -1,7 +1,26 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
+# Pagination bounds shared by the list/search endpoints. Every route clamps the
+# value into this window instead of rejecting it, so request models and raw
+# query parameters follow the same policy.
+MIN_LIST_LIMIT = 1
+MAX_LIST_LIMIT = 1000
+# SQLite binds OFFSET as a signed 64-bit integer; a larger Python int raises
+# OverflowError. A huge offset is meaningless, so clamp it.
+MAX_LIST_CURSOR = 2_147_483_647
+
+
+def clamp_list_limit(limit: int) -> int:
+    """Clamp a raw list/search limit into the shared pagination window."""
+    return max(MIN_LIST_LIMIT, min(limit, MAX_LIST_LIMIT))
+
+
+def clamp_cursor(cursor: int) -> int:
+    """Clamp a raw pagination cursor into a non-negative, SQLite-safe offset."""
+    return min(max(0, cursor), MAX_LIST_CURSOR)
 
 
 class GraphAddRequest(BaseModel):
@@ -43,6 +62,10 @@ class EpisodeResponse(BaseModel):
     created_at: datetime | None = None
     group_id: str = ""
     processed: bool = True
+    # Populated when a queued ingestion job failed for this episode.
+    error: str | None = None
+    # Real Neo4j uuid when ``uuid`` is a placeholder handed out at enqueue time.
+    real_uuid: str | None = None
 
 
 class EntityTypesRequest(BaseModel):
@@ -147,6 +170,33 @@ class BatchCreateRequest(BaseModel):
 
 class BatchItemsRequest(BaseModel):
     items: list[dict[str, Any]]
+
+    @field_validator("items")
+    @classmethod
+    def _validate_items(cls, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Reject items that cannot be represented as an episode body.
+
+        Every item must be an object, and the string fields the store/queue pass
+        to SQLite or graphiti must actually be strings (or null). This keeps a
+        malformed item from turning into a 500 at parameter binding time.
+        """
+        string_fields = (
+            "data",
+            "content",
+            "type",
+            "graph_id",
+            "thread_id",
+            "user_id",
+            "data_type",
+            "source_description",
+            "created_at",
+        )
+        for index, item in enumerate(items):
+            for key in string_fields:
+                value = item.get(key)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"item {index}: {key} must be a string")
+        return items
 
 
 # ── Graph statistics ──────────────────────────────────────────────────────────

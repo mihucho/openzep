@@ -1,3 +1,4 @@
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings
 
 
@@ -32,11 +33,36 @@ class Settings(BaseSettings):
     api_key: str | None = None  # if set, require Authorization: Bearer <key>
 
     # Episode ingestion tuning (issue #4). Slow upstream LLMs need longer windows.
-    graph_max_concurrent_batches: int = 2
     graph_max_bulk_retries: int = 2
     graph_max_single_retries: int = 2
     graph_bulk_timeout_seconds: int = 90
     graph_single_timeout_seconds: int = 60
+
+    # Ingestion queue: every graph write goes through one bounded worker pool so a
+    # burst of clients cannot fan out unbounded writes onto Neo4j (CPU saturation).
+    graph_max_concurrent_ingest: int = 2
+    graph_max_concurrent_reads: PositiveInt = 4
+    # Bound graphiti's internal fan-out and the amount of work per bulk call.
+    graph_max_coroutines: PositiveInt = 4
+    graph_bulk_chunk_size: PositiveInt = 50
+    # Hard cap on messages queued by one session-memory request.
+    graph_max_session_messages: PositiveInt = 200
+    # Maximum messages per session-memory job.
+    graph_session_memory_chunk_size: PositiveInt = 20
+    graph_ingest_max_pending: int = 5000
+    graph_ingest_poll_interval_seconds: float = 0.2
+    graph_ingest_max_attempts: int = 3
+    graph_ingest_retry_backoff_seconds: float = 5.0
+    # Hard cap on episodes per request / items per batch. The queue's backlog is
+    # measured in work units, and this cap also bounds each request's size.
+    graph_max_batch_size: int = 500
+    # One handler (single / session-memory / batch-item job) may not run forever:
+    # a hung upstream is cancelled and recorded as a retryable timeout.
+    graph_ingest_job_timeout_seconds: float = 300.0
+    # Destructive operations wait at most this long for ingest to drain, then
+    # answer 409 instead of blocking the caller.
+    graph_ingest_drain_timeout_seconds: float = 60.0
+    graph_shutdown_grace_seconds: int = 15
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 

@@ -5,16 +5,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from database import get_db
 from deps import get_graphiti, verify_api_key
+from engine.read_budget import read_budget
 
 router = APIRouter(prefix="/api/v2/sessions", tags=["messages"])
 
 
 async def _get_episodes(graphiti, session_id: str, limit: int):
-    return await graphiti.retrieve_episodes(
-        reference_time=datetime.now(timezone.utc),
-        last_n=limit,
-        group_ids=[session_id],
-    )
+    async with read_budget():
+        return await graphiti.retrieve_episodes(
+            reference_time=datetime.now(timezone.utc),
+            last_n=limit,
+            group_ids=[session_id],
+        )
 
 
 def _ep_to_message(ep) -> dict[str, Any]:

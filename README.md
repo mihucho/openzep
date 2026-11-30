@@ -246,6 +246,161 @@ OpenZep 已通过与 [MiroFish](https://github.com/666ghj/MiroFish)（多智能�
 | `POST` | `/api/v2/batches/{id}/process` | 开始异步处理 |
 | `GET` | `/api/v2/batches/{id}` | 查询 batch 状态 |
 | `GET` | `/api/v2/batches/{id}/items` | 查询 item 状态 |
+| `DELETE` | `/api/v2/batches/{id}` | 删除 draft/terminal batch（级联删除 items；`processing` 返回 409） |
+
+### 摄入队列（Neo4j 写入节流）
+
+图谱摄入接口（`/graph`、`/graph-batch`、`/sessions/{id}/memory`、`/batches/{id}/process`）
+都进入同一个**持久化摄入队列**（SQLite 表 `ingest_jobs`），由固定数量的 worker 执行：
+
+- `GRAPH_MAX_CONCURRENT_INGEST`（默认 2）限制所有进程合计同时运行的 ingest job 数。
+  `GRAPH_MAX_COROUTINES`（默认 4）限制单个 job 内 graphiti 的协程并发，两者相乘是协程数的近似上界，
+  Cypher 语句数取决于 graphiti 内部执行路径。
+- `GRAPH_MAX_CONCURRENT_READS`（默认 4）是每个 API 进程独立的直连 Neo4j 读预算。部署多个
+  API 进程时，总预算随进程数相乘。覆盖以下接口的图数据库读取：
+  - `POST /graph/search`、节点和边读取、`GET /graph/{id}/statistics`、
+    `GET /graph/list-all`、episode 轮询回源。
+  - `POST /sessions/search`、`GET /sessions/{id}/memory`、
+    `GET /sessions/{id}/messages` 及单条消息读取、`GET /facts/{uuid}`。
+
+  图统计在 Neo4j 端用 `COUNT` 统计节点、边和 episode。整图 DELETE 的 episode 枚举在
+  mutation 锁内执行，使用独立于读预算的删除路径。
+- `/graph-batch` 与 `POST /batches/{id}/items` 受 `GRAPH_MAX_BATCH_SIZE`（默认 500）限制。
+  `/graph-batch` 按 `GRAPH_BULK_CHUNK_SIZE`（默认 50）拆成多个 bulk job，在同一个事务中原子入队。
+  `POST /batches/{id}/process` 为每个 item 单独入队。遇到 **429** 时，此前已入队的 item 继续处理，
+  调用方可重试提交剩余 item。
+  `POST /sessions/{id}/memory` 每次最多接受 `GRAPH_MAX_SESSION_MESSAGES`（默认 200）条消息。
+  超出上述条数限制返回 **422**，单条内容另受 `MAX_DATA_SIZE`（10000 字符）限制。
+  请求按 `GRAPH_SESSION_MEMORY_CHUNK_SIZE`（默认 20）拆成多个 job 并原子入队。
+  同一 session 的分片与同一请求的 bulk 分片均按输入顺序处理。
+- 同一个 `graph_id` 的 job 按 ID 以 FIFO 顺序领取。前一个 job 处于运行或退避状态时，后续 job
+  等待它进入终态。租约过期后的在途写入见下文。
+- 任务落盘：进程重启后未完成的写入会继续执行。此前 `memory` 走 `BackgroundTasks`，
+  HTTP 返回 200 后重启即静默丢数据。
+- `GRAPH_INGEST_MAX_PENDING`（默认 5000）按工作量单位计。每个 pending 或 running job 占 1 单位，
+  job 中的每条 episode 再占 1 单位。默认分片大小下，500 条的 `/graph-batch` 占 510 单位
+  （10 个 job 加 500 条 episode），500 个 batch item 逐条入队共占 1000 单位。
+  新 job 使积压超过上限时，写接口返回 **429**。
+- 限流（包括异常的 `response.status_code == 429`）、超时和已识别的 Neo4j 瞬态错误均可重试。
+  bulk 块先有限重试，耗尽后交给队列退避，可重试错误不拆分。
+  不可重试错误最多拆分一次，子块仍失败时按条写入并逐条记录进度。
+
+写入接口是**异步确认**语义：`POST /api/v2/graph` 返回占位 `uuid` 与 `processed: false`，
+客户端轮询 `GET /api/v2/graph/episodes/{uuid}` 直到 `processed: true`（失败时该响应带 `error` 字段）。
+
+`GET /healthz` 会带上队列水位，方便观察积压：
+
+```json
+{"status": "ok", "ingest_queue": {"pending": 0, "running": 0, "done": 143, "failed": 0}}
+```
+
+#### 队列契约（多进程 / 重试 / 清理）
+
+多个 API 进程可以共享同一个队列数据库，以下语义由 SQLite 保证，而非进程内存：
+
+- **任务归属与租约（fencing）**：claim 写入 `claimed_by`（进程 owner）、唯一的
+  `claim_token` 与 `lease_expires_at`。完成、失败、逐 episode 进度写入都带 `claim_token`
+  做归属校验并检查 `rowcount`：租约被其他进程接管后的旧执行者无法再写入任何状态。
+  启动/claim 只回收“租约确实已过期”的 `running` 任务；本进程自己的任务只有在该 job
+  已不在 `_active_claims`（没有任何 worker 在执行）时才会被回收，不会抢走仍在运行的 worker。
+- **心跳**：续租使用独立 SQLite 连接与短事务，不会被 claim 的 `BEGIN IMMEDIATE` 阻塞；
+  只有仍对应本进程 `running` 任务的 graph 租约才会续期，释放失败的孤儿租约自然过期。
+- **graph 级串行**：`graph_leases` 表记录 `graph_id` 的持有者与过期时间；claim 只选择
+  租约空闲或已过期的 graph，因此跨进程任务也共享同一 graph 的租约。
+- **破坏性操作互斥**：`DELETE /graph/{id}`、`DELETE /sessions/{id}/memory`、
+  `DELETE /graph/episodes/{uuid}`（已落地的 episode）、`DELETE /facts/{uuid}` 都持有
+  数据库级 `mutation` 锁。同一进程内的并发调用由 `asyncio.Lock` 串行化，每次获取使用
+  独立 token；持锁期间所有进程停止 claim，并等待数据库中的 `running` 任务、本进程
+  in-flight 任务以及存活的 graph 租约全部排空后执行。graph 级删除（`/graph/{id}`、
+  `/sessions/{id}/memory`）还会在持锁时取消该 graph 的 **pending** 任务（历史 episode
+  标记为 `cancelled`），避免删除完成后排队任务继续写入、把数据“复活”。
+  `DELETE /facts/{uuid}` **不会**取消该 graph 的 pending 任务：排队中的 episode 仍可能
+  重建等价边；取消它们会丢弃与该 fact 无关的排队写入。
+  破坏性操作主体本身也受 `GRAPH_INGEST_DRAIN_TIMEOUT_SECONDS` 约束；续锁时会校验
+  token / rowcount，锁丢失或主体超时都会让请求以 **409** 失败，而不是假装成功。
+- **429 上限原子性**：`enqueue` 的“计数 + 插入”在同一个 `BEGIN IMMEDIATE` 事务内完成，
+  多进程并发写入也无法共同越过 `GRAPH_INGEST_MAX_PENDING`。
+- **已记录进度的重试**：每个 episode 的完成进度与真实 uuid 持久化在
+  `ingest_job_episodes.done` / `result_uuid`。任务重试时跳过已成功的 episode；永久失败时
+  按 episode 粒度返回状态——已写入的占位 `uuid` 报 `processed: true` 且无 `error`，只有真正
+  失败的报 `error`。bulk 路径同样把占位 uuid 映射到 graphiti 返回的真实 uuid，删除接口可
+  定位真实 episode。`session_memory` 为每条消息记录进度，重试不会重复写入已成功的消息。
+- **兼容 API**：`engine.graphiti_engine.add_messages_to_graph` 仅为旧调用方保留，逐条内联
+  写入，不经过本队列、不受并发/背压限制，且异常会向上抛出；新代码请使用
+  `POST /sessions/{id}/memory`。
+- **batch 状态持久化**：`batch_states` / `batch_items` 与队列同库。跨进程领取的
+  `batch_item` 能看到并回写同一份状态；已 `succeeded` 的 item 重投递直接返回已有真实
+  `episode_uuid`，不会重复写入，批次也能正确从 `processing` 收敛到 `succeeded` / `partial`。
+  所有状态迁移都是带 `WHERE status=...` 的条件 UPDATE：`processing` 不会覆盖 `succeeded`，
+  `/process` 先用条件迁移认领 item 再入队，入队失败时将 item 回滚为 `queued`。
+  单 UUID 入队去重只覆盖占位 UUID、kind 和 graph 均匹配的 `pending` 或 `running` job。
+- **batch 崩溃窗口恢复**：`/process` 在“item 标为 `processing`”与“job 插入”之间崩溃时，
+  启动阶段会回收没有 pending/running job 的 `processing` item：episode 已完成的重标为
+  `succeeded`，已取消的重标为 `cancelled`，已永久失败的重标为 `failed` 并保留错误。
+  其余重新入队，队列满时可以重试 `/process`，该入口也会先修复终态。空批次直接终结为
+  `succeeded`，不会永久停在 `processing`（也就不会让 `DELETE /batches/{id}` 永远 409）。
+  单独打开 batch 存储且队列表尚未初始化时，`requeue_orphaned_items` 返回 0，
+  保留现有状态，待队列初始化后再判断哪些 item 可以恢复。
+  取消 `batch_item` 的 episode 会同时把该 item 置为 `cancelled` 终态并触发批次收敛；
+  handler 发现 item 已终态时不会再写图。
+- **bulk 部分提交窗口**：graphiti 的 `add_episode_bulk` 会先持久化 episode，再提取节点/边；
+  **超时或提取阶段失败（包括 429）** 都可能留下已提交的 episode，而调用方拿不到对应的
+  UUID 映射。重试或拆分可能创建重复 episode；占位 UUID 只能定位成功记录下来的真实 UUID。
+  Graphiti 的 `RawEpisode.uuid` 用于读取已存在的节点。按名称、内容和 graph 猜测 UUID
+  可能误认合法的重复提交，而且 episode 节点存在时，实体与关系提取仍可能尚未完成。
+  安全重放需要稳定的写入标识以及对 episode、实体和关系的完成状态校验。
+- **租约与在途写入**：租约 TTL 是故障判定窗口。若执行进程停顿超过 TTL，另一进程可以接管
+  同 graph 任务或开始删除；旧进程**已经发出的 Cypher 仍可能提交**。SQLite 的 fencing
+  token 约束队列状态，图数据库事务独立提交。固定接管宽限期会延长故障恢复，任意时长的停顿
+  或在途事务仍可能跨过宽限期。图数据库级 fencing 需要 Graphiti 的每个写事务在同一事务内
+  验证所有权。当前按 at-least-once 处理该窗口。
+- **batch 保留期**：draft / `succeeded` / `partial` / `invalid` 批次可随时通过
+  `DELETE /api/v2/batches/{id}` 删除，删除在同一事务内级联清理 `batch_items`，因此终态批次
+  不会永久增长。`processing` 批次仍被 ingest job 持有，删除返回 **409**。
+- **投递语义为 at-least-once**：live job 去重仅作用于入队。进程在 Neo4j 提交后、SQLite 记录
+  进度前崩溃时，同一占位 UUID 的写入仍可能重放。
+- **取消语义（按 episode）**：`DELETE /graph/episodes/{uuid}` 只取消该 episode，不会连带
+  取消同一 job 的其他 episode；仅当 job 的全部 episode 都被取消时 job 才记为 `cancelled`。
+  `running` 状态下拒绝取消并返回 **409**（worker 可能已在 `add_episode` 内），不会返回
+  200 却继续写入。已落地的 episode 在 mutation 锁内按真实 uuid 删除。bulk 写入若未能
+  记录占位 uuid 到真实 uuid 的映射，删除接口返回 **409** 而不是假装删除成功。
+  队列仍保留 job 时，使用占位 UUID 删除已落地的 batch episode 会将对应的
+  `queued`、`processing` 或 `succeeded` item 标为 `cancelled`。job 清理后，保留的别名仍可用于
+  删除图谱中的 episode，批次状态保留当时的摄入结果。按真实 UUID 删除时，占位 UUID
+  在保留期内仍可能返回摄入历史。整图删除按带索引的 `ingest_job_episodes.graph_id` 清理
+  已记录该图且没有 live job 持有的占位映射。启动迁移仅回填父 job 仍存在的历史 NULL 映射。
+  迁移前父 job 已清理的映射仍为 NULL，保留到映射保留期结束。
+- **超时上限**：单个 handler（single / session-memory / batch-item job）执行超过
+  `GRAPH_INGEST_JOB_TIMEOUT_SECONDS` 会被取消并按超时错误重试；永久失败（含最后一次尝试
+  超时）时队列会按 payload 兜底终结对应 `batch_item`，不会留下永久 `processing` 的 item。
+  破坏性操作最多等待 `GRAPH_INGEST_DRAIN_TIMEOUT_SECONDS` 让在途写入排空，操作主体也受同一
+  上限约束，超时返回 **409**，不会无限阻塞 DELETE。心跳只续期“本进程 + 该 job 仍为
+  `running` 且 token 匹配”的租约；无 worker 但仍属于本进程的 `running` 任务会在心跳
+  （租约过期后）或下一次 claim / drain 时回收。
+- **保留期**：`done` / `cancelled` 任务在 24 小时后自动清理；`failed` 任务保留 7 天用于
+  排查，并额外限制为最新 10000 条。占位 uuid → 真实 uuid 的映射独立保留 30 天，关联 job
+  仍为 `pending` 或 `running` 时继续保留。job 行清理后仍可通过保留的映射轮询或删除对应
+  episode。清理在任务结束、取消以及租约续期心跳中周期性触发。
+- **轮询来源**：`GET /graph/episodes/{uuid}` 先查 SQLite 的占位 UUID 和写入状态，
+  再按真实 UUID 查询 Neo4j。所有 API 进程从同一个持久化状态读取。
+
+队列可调参数（`.env`）：
+
+```env
+GRAPH_INGEST_POLL_INTERVAL_SECONDS=0.2   # 无任务时 worker 的轮询间隔
+GRAPH_INGEST_RETRY_BACKOFF_SECONDS=5     # 重试退避基数，按尝试次数线性增长
+GRAPH_INGEST_JOB_TIMEOUT_SECONDS=300     # 单个 handler 的超时上限
+GRAPH_INGEST_DRAIN_TIMEOUT_SECONDS=60    # 破坏性操作等待 ingest 排空的上限（超时 409）
+GRAPH_MAX_BATCH_SIZE=500                 # 单次 /graph-batch 或单个 batch 的最大 item 数
+```
+
+batch item 的内容长度与 `/graph` 一样受 `MAX_DATA_SIZE`（10000 字符）限制，超限在
+`POST /batches/{id}/items` 返回 **422**。仅 `type == "graph_episode"` 的 item 会被执行；
+其他类型在 `/process` 时标记为 `failed`。
+
+分页参数（`/graph/search`、node/edge 列表、`/graph/list-all`、batches 列表）统一策略：
+`limit` 静默 clamp 到 `1..1000`（负数按 1），超出范围不会返回 422；`cursor` / `offset`
+负数按 0 处理。
 
 交互式 API 文档：`http://localhost:8000/docs`
 
@@ -274,7 +429,26 @@ NEO4J_PASSWORD=your-password
 
 # OpenZep API Key（可选，留空则禁用认证）
 API_KEY=your-openzep-api-key
+
+# 摄入队列 / Neo4j 压力（可选）
+GRAPH_MAX_CONCURRENT_INGEST=2      # 跨进程同时运行的 ingest job 数
+GRAPH_MAX_COROUTINES=4             # 单个 job 内 graphiti 的协程并发上限
+GRAPH_MAX_CONCURRENT_READS=4       # 每个 API 进程的直连 Neo4j 读并发上限
+GRAPH_BULK_CHUNK_SIZE=50           # 单个 bulk 块的最大 episode 数
+GRAPH_MAX_SESSION_MESSAGES=200    # 单次 session memory 请求的消息数上限
+GRAPH_SESSION_MEMORY_CHUNK_SIZE=20 # 每个 session memory 分片的消息数上限
+GRAPH_INGEST_MAX_PENDING=5000      # 活跃 job 数 + episode 数，超过返回 429
+GRAPH_MAX_BATCH_SIZE=500           # 单次 batch 的最大 episode/item 数（超过 422）
+GRAPH_INGEST_MAX_ATTEMPTS=3        # 每任务最大尝试次数（限流、超时、已识别的 Neo4j 瞬态错误）
+GRAPH_INGEST_POLL_INTERVAL_SECONDS=0.2   # 无任务时 worker 的轮询间隔
+GRAPH_INGEST_RETRY_BACKOFF_SECONDS=5     # 重试退避基数（按尝试次数线性增长）
+GRAPH_INGEST_JOB_TIMEOUT_SECONDS=300     # 单个 handler 执行上限，超时按可重试错误处理
+GRAPH_INGEST_DRAIN_TIMEOUT_SECONDS=60    # 破坏性操作等待在途写入排空的上限（超时 409）
+GRAPH_SHUTDOWN_GRACE_SECONDS=15    # 关停时等待在途写入完成的时间
 ```
+
+> Neo4j 驱动连接池沿用 graphiti-core / Neo4j driver 的默认值：写入压力由上面的
+> 全局 ingest 并发预算控制，覆盖 `driver.client` 私有属性反而会泄漏连接池并增加升级风险。
 
 ### 常见 LLM 提供商配置示例
 
@@ -357,6 +531,26 @@ GRAPH_SINGLE_TIMEOUT_SECONDS=120
 ```
 
 超时只是某条 episode 写入失败，不影响整体流程；调大窗口通常能消除告警。
+
+
+**Neo4j CPU 打满 / 反复 100%（写入把 Neo4j 压死）**
+
+一次 `add_episode` 会发出多条 Cypher 并执行向量索引检索。摄入请求进入持久化队列，可以通过
+队列水位和并发配置排查 Neo4j CPU 饱和问题：
+
+```bash
+# 1. 看队列水位：pending 长期增长说明消费跟不上，running 长期等于上限说明 Neo4j 是瓶颈
+curl -s http://127.0.0.1:8000/healthz
+
+# 2. 压低并发（默认 2，Neo4j 弱就设 1；多进程共享同一预算）
+GRAPH_MAX_CONCURRENT_INGEST=1
+
+# 3. 看失败任务的具体错误
+docker exec -it openzep sqlite3 /app/openzep.db \
+  "select id,graph_id,attempts,status,substr(last_error,1,200) from ingest_jobs where status='failed' order by id desc limit 20;"
+```
+
+队列并发=1 时，单个 graph 的写入严格串行，Neo4j CPU 曲线会变成平稳的锯齿而不是尖峰。
 
 **图谱为空（Nodes: 0, Edges: 0）**
 

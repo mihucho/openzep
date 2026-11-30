@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from database import get_db
 from deps import get_graphiti, verify_api_key
+from engine.read_budget import read_budget
 from models.session import SessionCreateRequest, SessionListResponse, SessionResponse
 
 router = APIRouter(prefix="/api/v2/sessions", tags=["sessions"])
@@ -57,7 +58,8 @@ async def search_sessions(
 
     graphiti = get_graphiti(request)
     group_ids = [r["session_id"] for r in rows]
-    edges = await graphiti.search(query=text, group_ids=group_ids, num_results=limit)
+    async with read_budget():
+        edges = await graphiti.search(query=text, group_ids=group_ids, num_results=limit)
 
     results = [
         {

@@ -27,7 +27,6 @@ from engine.ingest_queue import (
     STATUS_FAILED,
     STATUS_PENDING,
     STATUS_RUNNING,
-    TERMINAL_JOB_STATUSES,
     EpisodeJobStatus,
     EnqueueSpec,
     cancel_episode_job,
@@ -68,8 +67,6 @@ from routers.queue_http import enqueue_many_or_429, enqueue_or_429
 
 router = APIRouter(prefix="/api/v2", tags=["graph"], dependencies=[Depends(verify_api_key)])
 logger = logging.getLogger(__name__)
-
-TERMINAL_EPISODE_STATUSES = TERMINAL_JOB_STATUSES
 
 def _too_large(kind: str) -> HTTPException:
     """Build the 422 raised when one episode exceeds ``MAX_DATA_SIZE``."""
@@ -545,6 +542,9 @@ def _queued_episode_response(
 ) -> EpisodeResponse:
     """Build the polling response for an episode owned by an ingest job."""
     episode = queued.episode or {}
+    error = queued.error if queued.status == STATUS_FAILED else None
+    if queued.status == STATUS_CANCELLED:
+        error = "Episode was cancelled"
     return EpisodeResponse(
         uuid=uuid,
         name=episode.get("name") or "",
@@ -553,8 +553,8 @@ def _queued_episode_response(
         source=str(episode.get("source") or "message"),
         created_at=parse_datetime(episode.get("reference_time")) or now,
         group_id=queued.graph_id or "",
-        processed=queued.status in TERMINAL_EPISODE_STATUSES,
-        error=queued.error if queued.status == STATUS_FAILED else None,
+        processed=queued.status == STATUS_DONE,
+        error=error,
         real_uuid=queued.result_uuid,
     )
 

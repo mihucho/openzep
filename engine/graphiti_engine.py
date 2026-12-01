@@ -3,6 +3,7 @@ import logging
 import json
 from datetime import date, datetime, timezone
 from typing import Any
+from uuid import uuid4
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -22,7 +23,8 @@ from graphiti_core.utils import bulk_utils as graphiti_bulk_utils
 from engine.compat_embedder import CompatOpenAIEmbedder
 from config import Settings
 from engine.compat_openai_client import CompatOpenAIGenericClient
-from engine.data_ingestion import MAX_DATA_SIZE, normalize_episode_body, normalize_episode_type
+from engine.data_ingestion import MAX_DATA_SIZE, normalize_episode_body, normalize_episode_type, parse_datetime
+from models.graph import AddFactTripleRequest
 
 _GRAPHITI_SAVE_PATCHED = False
 _ORIGINAL_ADD_NODES_AND_EDGES_BULK_TX = graphiti_bulk_utils.add_nodes_and_edges_bulk_tx
@@ -326,6 +328,47 @@ async def get_fact_by_uuid(graphiti: Graphiti, uuid: str) -> dict[str, Any] | No
         "created_at": edge.created_at.isoformat() if edge.created_at else None,
         "group_id": getattr(edge, "group_id", None),
     }
+
+
+async def add_fact_triplet(
+    graphiti: Graphiti, body: AddFactTripleRequest,
+) -> tuple[EntityEdge, EntityNode, EntityNode]:
+    """Persist a fact and its endpoints through Graphiti, returning the resolved triple."""
+    group_id = body.graph_id or body.user_id
+    if not group_id:
+        raise ValueError("graph_id or user_id is required")
+    created_at = parse_datetime(body.created_at) or datetime.now(timezone.utc)
+    source = EntityNode(
+        uuid=body.source_node_uuid or str(uuid4()),
+        name=body.source_node_name,
+        summary=body.source_node_summary or "",
+        group_id=group_id,
+        labels=["Entity"],
+        created_at=created_at,
+    )
+    target = EntityNode(
+        uuid=body.target_node_uuid or str(uuid4()),
+        name=body.target_node_name,
+        summary=body.target_node_summary or "",
+        group_id=group_id,
+        labels=["Entity"],
+        created_at=created_at,
+    )
+    edge = EntityEdge(
+        uuid=body.fact_uuid or str(uuid4()),
+        name=body.fact_name,
+        fact=body.fact,
+        source_node_uuid=source.uuid,
+        target_node_uuid=target.uuid,
+        group_id=group_id,
+        created_at=created_at,
+        valid_at=parse_datetime(body.valid_at),
+        invalid_at=parse_datetime(body.invalid_at),
+        expired_at=parse_datetime(body.expired_at),
+    )
+    result = await graphiti.add_triplet(source, edge, target)
+    resolved_source, resolved_target = result.nodes
+    return result.edges[0], resolved_source, resolved_target
 
 
 async def delete_fact_by_uuid(graphiti: Graphiti, uuid: str) -> bool:

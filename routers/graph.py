@@ -5,14 +5,21 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.edges import EntityEdge
-from graphiti_core.errors import GroupsEdgesNotFoundError, GroupsNodesNotFoundError
+from graphiti_core.errors import (
+    EdgeNotFoundError,
+    GroupsEdgesNotFoundError,
+    GroupsNodesNotFoundError,
+    NodeLabelValidationError,
+    NodeNotFoundError,
+)
+from graphiti_core.helpers import validate_node_labels
 from graphiti_core.nodes import EntityNode, EpisodicNode
 
 from config import settings
 from deps import get_graphiti, verify_api_key
 from engine.data_ingestion import MAX_DATA_SIZE, parse_datetime
 from engine.read_budget import read_budget as _read_budget
-from engine.graphiti_engine import delete_episode_by_uuid
+from engine.graphiti_engine import add_fact_triplet, delete_episode_by_uuid
 from engine.ingest_payloads import EpisodeItem, EpisodesPayload
 from engine.ingest_queue import (
     STATUS_CANCELLED,
@@ -30,6 +37,8 @@ from engine.ingest_queue import (
 )
 from engine.ingest_tasks import KIND_EPISODES
 from models.graph import (
+    AddFactTripleRequest,
+    AddTripleResponse,
     EdgeListByGraphRequest,
     EdgeListResponse,
     EdgeResponse,
@@ -48,6 +57,7 @@ from models.graph import (
     GraphStatisticsResponse,
     NodeListByGraphRequest,
     NodeListResponse,
+    NodePatchRequest,
     NodeResponse,
     clamp_cursor,
     clamp_list_limit,
@@ -247,29 +257,103 @@ async def graph_create(body: GraphCreateRequest, request: Request):
 
 @router.post("/graph/search", response_model=GraphSearchResponse)
 async def graph_search(body: GraphSearchRequest, request: Request):
+    """Search related graph objects under one shared read slot."""
     graphiti = get_graphiti(request)
-
-    group_ids = None
-    if body.session_id:
-        group_ids = [body.session_id]
+    group_id = body.graph_id or body.user_id or body.session_id
+    limit = clamp_list_limit(body.limit)
+    scope = body.scope or "edges"
+    if scope not in {"edges", "nodes", "episodes"}:
+        raise HTTPException(status_code=HTTP_UNPROCESSABLE, detail="Unsupported search scope")
 
     async with _read_budget():
-        edges = await graphiti.search(
+        candidates = await graphiti.search(
             query=body.query,
-            group_ids=group_ids,
-            num_results=clamp_list_limit(body.limit),
+            group_ids=[group_id] if group_id else None,
+            num_results=limit,
         )
+        edges = [edge for edge in candidates if _matches_min_score(edge, body.min_score)]
+        if scope == "nodes":
+            return GraphSearchResponse(nodes=await _search_nodes(graphiti.driver, edges, limit))
+        if scope == "episodes":
+            episode_ids = list(dict.fromkeys(uid for edge in edges for uid in edge.episodes))
+            episodes = await _search_episodes(graphiti.driver, episode_ids[:limit])
+            return GraphSearchResponse(
+                episodes=[_episode_response(episode) for episode in episodes.values()]
+            )
+        return await _search_edges(graphiti.driver, edges, limit)
 
-    results = [
-        GraphSearchResult(
-            uuid=e.uuid,
-            fact=e.fact,
-            score=getattr(e, "score", None),
-        )
-        for e in edges
-        if getattr(e, "score", 1.0) >= body.min_score
+
+def _matches_min_score(edge: EntityEdge, minimum: float) -> bool:
+    """Preserve the legacy default for Graphiti edges without a score."""
+    score = getattr(edge, "score", None)
+    return (1.0 if score is None else score) >= minimum
+
+
+async def _search_episodes(driver, episode_ids: list[str]) -> dict[str, EpisodicNode]:
+    """Load distinct episode references while the caller holds the read slot."""
+    episodes = {}
+    for episode_id in dict.fromkeys(episode_ids):
+        try:
+            episodes[episode_id] = await EpisodicNode.get_by_uuid(driver, episode_id)
+        except NodeNotFoundError:
+            continue
+    return episodes
+
+
+async def _search_edges(driver, candidates: list[EntityEdge], limit: int) -> GraphSearchResponse:
+    """Build compatible edge and fact results with first-episode provenance."""
+    edges = [edge for edge in candidates if edge.created_at is not None][:limit]
+    episodes = await _search_episodes(driver, [edge.episodes[0] for edge in edges if edge.episodes])
+    mapped = [
+        _edge_response(edge, _source_description(episodes, edge.episodes[0] if edge.episodes else None))
+        for edge in edges
     ]
-    return GraphSearchResponse(results=results)
+    return GraphSearchResponse(
+        edges=mapped,
+        facts=[edge.fact for edge in mapped],
+        results=[
+            GraphSearchResult(uuid=edge.uuid, fact=edge.fact, score=getattr(edge, "score", None))
+            for edge in edges
+        ],
+    )
+
+
+async def _search_nodes(driver, edges: list[EntityEdge], limit: int) -> list[NodeResponse]:
+    """Hydrate only the ranked edge endpoints selected for the node response."""
+    provenance: dict[str, str | None] = {}
+    for edge in edges:
+        for node_id in (edge.source_node_uuid, edge.target_node_uuid):
+            if provenance.get(node_id) is None:
+                provenance[node_id] = edge.episodes[0] if edge.episodes else None
+
+    nodes = []
+    for node_id in list(provenance)[:limit]:
+        try:
+            nodes.append(await EntityNode.get_by_uuid(driver, node_id))
+        except NodeNotFoundError:
+            continue
+    episodes = await _search_episodes(
+        driver, [episode_id for node in nodes if (episode_id := provenance[node.uuid])]
+    )
+    return [_node_response(node, _source_description(episodes, provenance[node.uuid])) for node in nodes]
+
+
+def _source_description(episodes: dict[str, EpisodicNode], episode_id: str | None) -> str | None:
+    """Return the source description for an available episode reference."""
+    episode = episodes.get(episode_id) if episode_id is not None else None
+    return episode.source_description if episode is not None else None
+
+
+@router.post("/graph/add-fact-triple", response_model=AddTripleResponse)
+async def add_fact_triple(body: AddFactTripleRequest, request: Request):
+    """Write a fact triple under the graph mutation lock."""
+    async with mutation_slot():
+        edge, source, target = await add_fact_triplet(get_graphiti(request), body)
+    return AddTripleResponse(
+        edge=_edge_response(edge),
+        source_node=_node_response(source),
+        target_node=_node_response(target),
+    )
 
 
 # ── graph.node.get_by_graph_id (POST) ─────────────────────────────────────────
@@ -291,18 +375,7 @@ async def get_nodes_by_graph_id(
             )
     except GroupsNodesNotFoundError:
         return []
-    return [
-        NodeResponse(
-            uuid=n.uuid,
-            name=n.name,
-            group_id=n.group_id,
-            summary=n.summary or "",
-            labels=_ensure_custom_label(list(getattr(n, "labels", []))),
-            attributes=n.attributes or {},
-            created_at=getattr(n, "created_at", None),
-        )
-        for n in nodes
-    ]
+    return [_node_response(node) for node in nodes]
 
 
 def _ensure_custom_label(labels: list[str]) -> list[str]:
@@ -320,6 +393,75 @@ async def get_node_by_uuid(uuid: str, request: Request):
     graphiti = get_graphiti(request)
     async with _read_budget():
         node = await EntityNode.get_by_uuid(graphiti.driver, uuid=uuid)
+    return _node_response(node)
+
+
+@router.delete("/graph/node/{uuid}")
+async def delete_graph_node(uuid: str, request: Request):
+    """Delete an entity and its incident relationships under the mutation lock."""
+    driver = get_graphiti(request).driver
+    async with mutation_slot():
+        node = await _get_node_for_mutation(driver, uuid)
+        await node.delete(driver)
+    return {"message": "Node deleted"}
+
+
+@router.patch("/graph/node/{uuid}", response_model=NodeResponse)
+async def patch_graph_node(uuid: str, request: Request, body: NodePatchRequest | None = None):
+    """Apply supplied node fields while preserving the remaining graph data."""
+    graphiti = get_graphiti(request)
+    updates = body.model_dump(exclude_unset=True, exclude_none=True) if body else {}
+    if not updates:
+        async with _read_budget():
+            node = await _get_node_for_mutation(graphiti.driver, uuid)
+        return _node_response(node)
+
+    async with mutation_slot():
+        node = await _get_node_for_mutation(graphiti.driver, uuid)
+        await _save_patched_node(graphiti, node, updates)
+    return _node_response(node)
+
+
+async def _get_node_for_mutation(driver, node_id: str) -> EntityNode:
+    """Translate a missing entity into the HTTP response for maintenance routes."""
+    try:
+        return await EntityNode.get_by_uuid(driver, node_id)
+    except NodeNotFoundError as exc:
+        raise HTTPException(status_code=HTTP_NOT_FOUND, detail="Node not found") from exc
+
+
+async def _save_patched_node(graphiti, node: EntityNode, updates: dict) -> None:
+    """Preserve the name embedding and remove custom labels replaced by the patch."""
+    driver = graphiti.driver
+    removed_labels = []
+    if "labels" in updates:
+        # Graphiti's save adds labels without clearing the previous labels.
+        labels = updates["labels"]
+        removed_labels = sorted(set(node.labels) - set(labels) - {"Entity"})
+        try:
+            validate_node_labels(labels + removed_labels)
+        except NodeLabelValidationError as exc:
+            raise HTTPException(status_code=HTTP_UNPROCESSABLE, detail=str(exc)) from exc
+
+    name_changed = "name" in updates and updates["name"] != node.name
+    for field, value in updates.items():
+        setattr(node, field, value)
+    if name_changed:
+        await node.generate_name_embedding(graphiti.embedder)
+    elif node.name_embedding is None:
+        await node.load_name_embedding(driver)
+    await node.save(driver)
+    if removed_labels:
+        label_expression = ":".join(removed_labels)
+        query = f"MATCH (n:Entity {{uuid: $uuid}}) REMOVE n:{label_expression}"
+        if driver.provider == GraphProvider.NEO4J:
+            await driver.execute_query(query, params={"uuid": node.uuid})
+        else:
+            await driver.execute_query(query, uuid=node.uuid)
+
+
+def _node_response(node: EntityNode, source_description: str | None = None) -> NodeResponse:
+    """Map a Graphiti entity without modifying its stored labels."""
     return NodeResponse(
         uuid=node.uuid,
         name=node.name,
@@ -328,6 +470,7 @@ async def get_node_by_uuid(uuid: str, request: Request):
         labels=_ensure_custom_label(list(getattr(node, "labels", []))),
         attributes=node.attributes or {},
         created_at=getattr(node, "created_at", None),
+        source_description=source_description,
     )
 
 
@@ -338,23 +481,7 @@ async def get_node_entity_edges(uuid: str, request: Request):
     graphiti = get_graphiti(request)
     async with _read_budget():
         edges = await EntityEdge.get_by_node_uuid(graphiti.driver, node_uuid=uuid)
-    return [
-        EdgeResponse(
-            uuid=e.uuid,
-            name=e.name,
-            group_id=e.group_id,
-            fact=e.fact or "",
-            source_node_uuid=e.source_node_uuid,
-            target_node_uuid=e.target_node_uuid,
-            created_at=getattr(e, "created_at", None),
-            expired_at=getattr(e, "expired_at", None),
-            valid_at=getattr(e, "valid_at", None),
-            invalid_at=getattr(e, "invalid_at", None),
-            episodes=list(getattr(e, "episodes", []) or []),
-            attributes=getattr(e, "attributes", {}) or {},
-        )
-        for e in edges
-    ]
+    return [_edge_response(edge) for edge in edges]
 
 
 # ── graph.edge.get_by_graph_id (POST) ─────────────────────────────────────────
@@ -376,23 +503,39 @@ async def get_edges_by_graph_id(
             )
     except GroupsEdgesNotFoundError:
         return []
-    return [
-        EdgeResponse(
-            uuid=e.uuid,
-            name=e.name,
-            group_id=e.group_id,
-            fact=e.fact or "",
-            source_node_uuid=e.source_node_uuid,
-            target_node_uuid=e.target_node_uuid,
-            created_at=getattr(e, "created_at", None),
-            expired_at=getattr(e, "expired_at", None),
-            valid_at=getattr(e, "valid_at", None),
-            invalid_at=getattr(e, "invalid_at", None),
-            episodes=list(getattr(e, "episodes", []) or []),
-            attributes=getattr(e, "attributes", {}) or {},
-        )
-        for e in edges
-    ]
+    return [_edge_response(edge) for edge in edges]
+
+
+def _edge_response(edge: EntityEdge, source_description: str | None = None) -> EdgeResponse:
+    """Map the edge fields exposed by the SDK."""
+    return EdgeResponse(
+        uuid=edge.uuid,
+        name=edge.name,
+        group_id=edge.group_id,
+        fact=edge.fact or "",
+        source_node_uuid=edge.source_node_uuid,
+        target_node_uuid=edge.target_node_uuid,
+        created_at=getattr(edge, "created_at", None),
+        expired_at=getattr(edge, "expired_at", None),
+        valid_at=getattr(edge, "valid_at", None),
+        invalid_at=getattr(edge, "invalid_at", None),
+        episodes=list(getattr(edge, "episodes", []) or []),
+        attributes=getattr(edge, "attributes", {}) or {},
+        source_description=source_description,
+    )
+
+
+@router.delete("/graph/edge/{uuid}")
+async def delete_graph_edge(uuid: str, request: Request):
+    """Delete an entity edge under the mutation lock."""
+    driver = get_graphiti(request).driver
+    async with mutation_slot():
+        try:
+            edge = await EntityEdge.get_by_uuid(driver, uuid)
+        except EdgeNotFoundError as exc:
+            raise HTTPException(status_code=HTTP_NOT_FOUND, detail="Edge not found") from exc
+        await edge.delete(driver)
+    return {"message": "Edge deleted"}
 
 
 # ── graph.episode.get ─────────────────────────────────────────────────────────
@@ -423,13 +566,19 @@ async def _stored_episode_response(uuid: str, graphiti, now: datetime) -> Episod
             ep = await EpisodicNode.get_by_uuid(graphiti.driver, uuid=uuid)
     except Exception:
         raise HTTPException(status_code=HTTP_NOT_FOUND, detail="Episode not found")
+    return _episode_response(ep, created_at_default=now)
+
+
+def _episode_response(ep: EpisodicNode, *, created_at_default: datetime | None = None) -> EpisodeResponse:
+    """Map a stored episode without making another graph query."""
+    source = getattr(ep, "source", "message")
     return EpisodeResponse(
         uuid=ep.uuid,
         name=ep.name,
         content=ep.content,
         source_description=getattr(ep, "source_description", ""),
-        source=str(getattr(ep, "source", "message")),
-        created_at=getattr(ep, "created_at", None) or now,
+        source=str(getattr(source, "value", source)),
+        created_at=getattr(ep, "created_at", None) or created_at_default,
         group_id=getattr(ep, "group_id", ""),
         processed=True,
         real_uuid=ep.uuid,
@@ -471,17 +620,9 @@ async def _alias_episode_response(
             ep = await EpisodicNode.get_by_uuid(graphiti.driver, queued.result_uuid)
     except Exception:
         return None
-    return EpisodeResponse(
-        uuid=uuid,
-        name=ep.name,
-        content=ep.content,
-        source_description=getattr(ep, "source_description", ""),
-        source=str(getattr(ep, "source", "message")),
-        created_at=getattr(ep, "created_at", None) or now,
-        group_id=getattr(ep, "group_id", ""),
-        processed=True,
-        real_uuid=ep.uuid,
-    )
+    response = _episode_response(ep, created_at_default=now)
+    response.uuid = uuid
+    return response
 
 
 @router.delete("/graph/episodes/{uuid}")

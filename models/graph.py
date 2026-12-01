@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 
 # Pagination bounds shared by the list/search endpoints. Every route clamps the
 # value into this window instead of rejecting it, so request models and raw
@@ -77,10 +77,15 @@ class EntityTypesRequest(BaseModel):
 
 class GraphSearchRequest(BaseModel):
     query: str
+    graph_id: str | None = None
     user_id: str | None = None
     session_id: str | None = None
     limit: int = 10
     min_score: float = 0.0
+    scope: str | None = "edges"
+    reranker: str | None = None
+    min_fact_rating: float | None = None
+    search_filters: dict | None = None
 
 
 class GraphSearchResult(BaseModel):
@@ -88,10 +93,6 @@ class GraphSearchResult(BaseModel):
     fact: str
     score: float | None = None
     metadata: dict[str, Any] = {}
-
-
-class GraphSearchResponse(BaseModel):
-    results: list[GraphSearchResult] = []
 
 
 # ── Node models ───────────────────────────────────────────────────────────────
@@ -104,6 +105,7 @@ class NodeResponse(BaseModel):
     labels: list[str] = []
     attributes: dict[str, Any] = {}
     created_at: datetime | None = None
+    source_description: str | None = None
 
 
 class NodeListResponse(BaseModel):
@@ -126,11 +128,58 @@ class EdgeResponse(BaseModel):
     invalid_at: datetime | None = None
     episodes: list[str] = []
     attributes: dict[str, Any] = {}
+    source_description: str | None = None
 
 
 class EdgeListResponse(BaseModel):
     edges: list[EdgeResponse] = []
     total_count: int = 0
+
+
+class GraphSearchResponse(BaseModel):
+    results: list[GraphSearchResult] = []
+    edges: list[EdgeResponse] = []
+    nodes: list[NodeResponse] = []
+    episodes: list[EpisodeResponse] = []
+    facts: list[str] = []
+
+
+class AddFactTripleRequest(BaseModel):
+    fact: str
+    fact_name: str
+    source_node_name: str
+    target_node_name: str
+    graph_id: str | None = None
+    user_id: str | None = None
+    created_at: datetime | None = None
+    valid_at: datetime | None = None
+    invalid_at: datetime | None = None
+    expired_at: datetime | None = None
+    fact_uuid: str | None = None
+    source_node_uuid: str | None = None
+    target_node_uuid: str | None = None
+    source_node_summary: str | None = None
+    target_node_summary: str | None = None
+
+    @model_validator(mode="after")
+    def require_graph_or_user(self):
+        """Ensure the triple has a graph group before dispatching the write."""
+        if not (self.graph_id or self.user_id):
+            raise ValueError("graph_id or user_id is required")
+        return self
+
+
+class AddTripleResponse(BaseModel):
+    edge: EdgeResponse
+    source_node: NodeResponse
+    target_node: NodeResponse
+
+
+class NodePatchRequest(BaseModel):
+    name: str | None = None
+    summary: str | None = None
+    labels: list[str] | None = None
+    attributes: dict[str, Any] | None = None
 
 
 # ── Batch episode add ─────────────────────────────────────────────────────────

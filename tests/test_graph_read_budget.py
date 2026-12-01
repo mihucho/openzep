@@ -104,7 +104,9 @@ def test_graph_session_memory_messages_and_facts_share_one_read_slot(monkeypatch
             cursor = SimpleNamespace(**{method: fetch})
             return SimpleNamespace(execute=AsyncMock(return_value=cursor))
 
-        graphiti = SimpleNamespace(search=search, retrieve_episodes=retrieve_episodes)
+        graphiti = SimpleNamespace(
+            driver=SimpleNamespace(), search=search, retrieve_episodes=retrieve_episodes
+        )
         for router in (graph, sessions, memory, messages, facts):
             monkeypatch.setattr(router, "get_graphiti", lambda _: graphiti)
         monkeypatch.setattr(memory, "assemble_context_block", assemble)

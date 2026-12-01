@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import json
 from datetime import date, datetime, timezone
@@ -6,6 +7,7 @@ from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
+from neo4j import AsyncGraphDatabase
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
 from graphiti_core.driver.falkordb_driver import FalkorDriver
@@ -122,18 +124,46 @@ def patch_graphiti_save_paths() -> None:
     _GRAPHITI_SAVE_PATCHED = True
 
 
+def _create_neo4j_driver(s: Settings) -> Neo4jDriver:
+    """Build graphiti's Neo4j driver around a pool that detects half-open connections.
+
+    ``Neo4jDriver`` does not forward pool kwargs, so its default client keeps
+    ``liveness_check_timeout=None`` and a one-hour lifetime. A connection that the
+    network path dropped while idle is then handed out again and the first read
+    fails (OSError 121 on Windows). The default client is replaced before it opens
+    any connection; it is closed on the running loop so its pool is not leaked.
+    """
+    driver = Neo4jDriver(
+        uri=s.neo4j_uri, user=s.neo4j_user, password=s.neo4j_password
+    )
+    unused = driver.client
+    driver.client = AsyncGraphDatabase.driver(
+        s.neo4j_uri,
+        auth=(s.neo4j_user, s.neo4j_password),
+        liveness_check_timeout=s.neo4j_liveness_check_timeout_seconds,
+        max_connection_lifetime=s.neo4j_max_connection_lifetime_seconds,
+        connection_timeout=s.neo4j_connection_timeout_seconds,
+    )
+    _close_unused_client(unused)
+    return driver
+
+
+def _close_unused_client(client: Any) -> None:
+    """Close a client that never opened a connection, without blocking the caller."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Sync callers (tests) have no loop; nothing was connected, so there is
+        # no pool to release.
+        return
+    loop.create_task(client.close())
+
+
 def create_graphiti(s: Settings) -> Graphiti:
     patch_graphiti_save_paths()
 
     if s.graph_db == "neo4j":
-        # graphiti-core constructs its own Neo4j client and does not forward
-        # pool kwargs, so overriding ``driver.client`` would leak the original
-        # pool and break on upgrades. The ingest queue bounds how many jobs
-        # write concurrently, which is the real CPU guard; the driver's default
-        # pool is therefore kept untouched.
-        driver = Neo4jDriver(
-            uri=s.neo4j_uri, user=s.neo4j_user, password=s.neo4j_password
-        )
+        driver = _create_neo4j_driver(s)
     else:
         driver = FalkorDriver(host=s.falkordb_host, port=s.falkordb_port)
 

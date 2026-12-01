@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = "password123"
+    # Pooled connections can be dropped silently by a NAT/firewall while idle.
+    # The driver's defaults (liveness check off, 1h lifetime) hand such half-open
+    # connections back out, and the first read fails. Check a connection that has
+    # been idle this long before reusing it, and retire connections older than
+    # the lifetime. Keep the lifetime below the network's idle timeout.
+    neo4j_liveness_check_timeout_seconds: float = 30.0
+    neo4j_max_connection_lifetime_seconds: float = 300.0
+    neo4j_connection_timeout_seconds: float = 10.0
 
     # FalkorDB
     falkordb_host: str = "localhost"

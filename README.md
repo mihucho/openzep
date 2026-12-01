@@ -30,7 +30,7 @@
 - **自由选择 LLM** — 支持 Claude、GPT、SiliconFlow、Ollama 等任意 OpenAI 兼容 API
 - **完全自托管** — 数据不出本地，无订阅费，无隐私风险
 - **真实图谱记忆** — 基于 Graphiti 时序知识图谱，自动提取实体关系，非简单向量检索
-- **完整 API 覆盖** — 实现全部 20 个 Zep V2 REST API 端点
+- **Graph API 兼容** — 覆盖当前集成使用的 `zep-cloud==3.13.0` graph 调用面
 - **Docker 一键部署** — 开箱即用
 
 ---
@@ -167,10 +167,10 @@ OpenZep 已通过与 [MiroFish](https://github.com/666ghj/MiroFish)（多智能�
 | 问题 | 影响 | 修复方案 |
 |------|------|----------|
 | 仅支持 `Bearer` 鉴权格式 | mirofish 使用 `Api-Key` 格式，鉴权失败 | 同时支持两种格式 |
-| episode 同步处理导致超时 | 大批量 episode 处理超时，图谱构建失败 | 改为异步后台 + Semaphore 限流 + 进度轮询 |
+| episode 同步处理导致超时 | 大批量 episode 处理超时，图谱构建失败 | 改为持久化队列、写入并发限制和进度轮询 |
 | MiroFish 动态 ontology 未生效 | 所有实体都退化成 `ExtractedEntity`，图谱类型单一 | 接入 `/entity-types`，将 ontology 注入 Graphiti 提取流程，仅在无自定义标签时回退 |
 | 空图谱查询抛出异常 | 初始化阶段报错 | 捕获异常返回空列表 |
-| `EpisodeResponse` 缺少 `processed` 字段 | mirofish 轮询状态卡死 | 添加 `processed: bool = True` |
+| `EpisodeResponse` 缺少 `processed` 字段 | mirofish 无法轮询摄入结果 | 按摄入状态返回 `processed` 和 `error` |
 
 ---
 
@@ -219,25 +219,60 @@ OpenZep 已通过与 [MiroFish](https://github.com/666ghj/MiroFish)（多智能�
 
 ### Facts & Graph
 
+当前集成固定使用 `zep-cloud==3.13.0`，调用面限于 graph API：
+
+- 创建和配置图谱用 `graph.create`、`graph.set_ontology`。摄入和搜索用 `graph.add`、`graph.add_batch`、`graph.search`。
+- Episode 读删用 `graph.episode.get`、`graph.episode.delete`。节点和边读取包括按 UUID 或图谱读取节点、按图谱读取边，以及读取节点关联的边。
+- 图谱维护包括添加事实三元组、删除边、删除或更新节点，具体 HTTP 路径见下表。
+
+兼容性验证范围限于上述集成调用。SDK 的 thread（含消息）、context、project、task 和 user
+接口不在本次覆盖范围内。Graph SDK 的 clone、图谱详情读取与更新、按用户读取节点或边、
+按图谱或用户列出 episode 等方法也未纳入该集成。下文的 session 和独立 batch 路由是服务
+额外提供的接口，`graph.add_batch` 对应 `/graph-batch`。
+
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/api/v2/facts/{uuid}` | 获取单个知识图谱 fact |
 | `DELETE` | `/api/v2/facts/{uuid}` | 删除单个 fact |
+| `POST` | `/api/v2/graph/create` | 创建图谱 |
+| `POST` | `/api/v2/graph/set-ontology` | 设置图谱 ontology |
 | `POST` | `/api/v2/graph` | 添加 episode（单条） |
 | `POST` | `/api/v2/graph-batch` | 批量添加 episode |
 | `GET` | `/api/v2/graph/episodes/{uuid}` | 获取单个 episode 详情 |
 | `DELETE` | `/api/v2/graph/episodes/{uuid}` | 删除单个 episode（级联清理关联边与孤儿节点） |
 | `POST` | `/api/v2/graph/search` | 知识图谱语义搜索 |
+| `POST` | `/api/v2/graph/add-fact-triple` | 添加一条事实三元组 |
 | `GET` | `/api/v2/graph/node/{uuid}` | 获取单个图节点 |
+| `POST` | `/api/v2/graph/node/graph/{graph_id}` | 按图谱读取节点 |
 | `GET` | `/api/v2/graph/node/{uuid}/entity-edges` | 获取节点关联的边 |
+| `POST` | `/api/v2/graph/edge/graph/{graph_id}` | 按图谱读取边 |
+| `DELETE` | `/api/v2/graph/edge/{uuid}` | 删除单条边 |
+| `DELETE` | `/api/v2/graph/node/{uuid}` | 删除单个节点 |
+| `PATCH` | `/api/v2/graph/node/{uuid}` | 更新节点名称、摘要、标签或属性 |
 | `GET` | `/api/v2/graph/{graph_id}/statistics` | 获取图谱统计信息 |
 | `DELETE` | `/api/v2/graph/{graph_id}` | 删除整个图谱 |
 | `GET` | `/api/v2/graph/list-all` | 列出所有知识图谱（含节点/边数量） |
 
+#### Graph search
+
+`POST /api/v2/graph/search` 接收必填的 `query`。搜索范围按
+`graph_id → user_id → session_id` 选择第一个非空值。三项均未提供时，不指定图谱筛选。
+`limit` 默认 10，限制在 1–1000；`min_score` 用于筛选匹配边。
+`reranker`、`min_fact_rating` 和 `search_filters` 可传入，当前实现沿用 Graphiti 默认行为。
+
+| `scope` | 响应内容 |
+|---|---|
+| `edges`（默认） | `edges` 返回匹配边，`facts` 按相同顺序返回边的事实文本。 |
+| `nodes` | `nodes` 由匹配边的端点去重后推导。 |
+| `episodes` | `episodes` 返回匹配边所引用的 episode。 |
+
+响应包含 `edges`、`nodes`、`episodes` 和 `facts`，当前范围未填充的字段为空数组。
+边和节点的 `source_description` 是兼容扩展，可用时取自关联 episode。
+
 ### Batch ingestion
 
-兼容 `zep-cloud` SDK 3.25+ 的批量图谱写入流程：先创建 batch，再添加
-`graph_episode` items，最后调用 process 并轮询状态。
+本节记录独立的 batch 路由。先创建 batch，再添加 `graph_episode` items，最后调用
+`process` 并轮询状态。
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -285,8 +320,13 @@ OpenZep 已通过与 [MiroFish](https://github.com/666ghj/MiroFish)（多智能�
   bulk 块先有限重试，耗尽后交给队列退避，可重试错误不拆分。
   不可重试错误最多拆分一次，子块仍失败时按条写入并逐条记录进度。
 
-写入接口是**异步确认**语义：`POST /api/v2/graph` 返回占位 `uuid` 与 `processed: false`，
-客户端轮询 `GET /api/v2/graph/episodes/{uuid}` 直到 `processed: true`（失败时该响应带 `error` 字段）。
+写入接口采用异步确认。`graph.add` 和 `graph.add_batch` 返回已入队的占位 UUID。
+客户端可通过 `GET /api/v2/graph/episodes/{uuid}` 查询摄入状态。仅 `done` 返回
+`processed: true`。排队和运行中为 `processed: false`，`failed` 和 `cancelled` 同样为
+`processed: false`，并带 `error`，客户端应据此停止等待。
+
+当前集成的客户端等待窗口为 600 秒。大批量文档的排队和处理可能超过该窗口，客户端超时后已入队
+任务仍可能继续执行。上线前应按实际文档大小和并发做压测，再调整批次大小与摄入并发。
 
 `GET /healthz` 会带上队列水位，方便观察积压：
 
@@ -321,9 +361,9 @@ OpenZep 已通过与 [MiroFish](https://github.com/666ghj/MiroFish)（多智能�
 - **429 上限原子性**：`enqueue` 的“计数 + 插入”在同一个 `BEGIN IMMEDIATE` 事务内完成，
   多进程并发写入也无法共同越过 `GRAPH_INGEST_MAX_PENDING`。
 - **已记录进度的重试**：每个 episode 的完成进度与真实 uuid 持久化在
-  `ingest_job_episodes.done` / `result_uuid`。任务重试时跳过已成功的 episode；永久失败时
-  按 episode 粒度返回状态——已写入的占位 `uuid` 报 `processed: true` 且无 `error`，只有真正
-  失败的报 `error`。bulk 路径同样把占位 uuid 映射到 graphiti 返回的真实 uuid，删除接口可
+  `ingest_job_episodes.done` / `result_uuid`。任务重试时跳过已记录为完成的 episode。
+  轮询按 episode 粒度返回状态，`done` 为 `processed: true`，`failed` 和 `cancelled` 为
+  `processed: false` 并带 `error`。bulk 路径同样把占位 uuid 映射到 graphiti 返回的真实 uuid，删除接口可
   定位真实 episode。`session_memory` 为每条消息记录进度，重试不会重复写入已成功的消息。
 - **兼容 API**：`engine.graphiti_engine.add_messages_to_graph` 仅为旧调用方保留，逐条内联
   写入，不经过本队列、不受并发/背压限制，且异常会向上抛出；新代码请使用
@@ -585,6 +625,20 @@ nohup .venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 > openzep.log 2>&1 &
 > **启动时的索引报错**：首次启动或 Neo4j 容器已存在数据时，日志中会出现 `EquivalentSchemaRuleAlreadyExists` 错误，这是 graphiti-core 在 Neo4j 5 上重复创建索引时的已知行为，**不影响服务正常运行**，可忽略。
 
 > **uvicorn 找不到**：如果直接运行 `uvicorn` 提示 command not found，请确保已激活 venv（`source .venv/bin/activate`），或使用完整路径 `.venv/bin/uvicorn`。
+
+### 真实 HTTP 契约测试
+
+使用 `zep-cloud==3.13.0` 对运行中的 OpenZep 测试实例执行 13 步契约测试。脚本创建测试图后，先用 `graph.set_ontology` 设置本体，再验证同一图的写入、搜索、分页和维护接口。先安装 `requirements-dev.txt`，并在当前终端设置 `OPENZEP_API_KEY`。
+
+```bash
+python -m pip install -r requirements-dev.txt
+read -rsp 'OpenZep API Key: ' OPENZEP_API_KEY
+export OPENZEP_API_KEY
+python scripts/http_contract_test.py --base-url http://127.0.0.1:8000/api/v2 --verbose
+```
+
+脚本默认创建随机测试图并在结束时清理。可用 `--graph-id` 指定全新的测试图 ID，用 `--timeout` 设置摄入轮询时限（默认 180 秒），或用 `--keep-graph` 保留测试图排查。密钥按 `--api-key`、`OPENZEP_API_KEY`、`ZEP_API_KEY` 的顺序取值。
+
 
 ---
 
